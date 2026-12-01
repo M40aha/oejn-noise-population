@@ -1,16 +1,20 @@
+// Dashboard model: an illustrative OEJN year built on the departures observed on 1 Oct 2026.
+// Base fuel and residents per departure come from the recorded flights by class (narrowbody / widebody), so every
+// widebody type counts with its own fuel (A330, B787, B777 ...), not as a B777-300ER.
+// The two levers use deltas: fleet = the same recorded A320 tracks flown by an A320neo (OpenAP, Copilot engine data);
+// runway balance = 34L minus 34C for the same exit in the simulated published-route catalogue (A320 / A20N).
 export const BASIS = {
   departuresPerDay: 425,
   daysPerMonth: 30.4,
   daysPerYear: 365,
   runwaySplit: { '34C': 0.88, '34L': 0.12 },
-  mix: { A320: 70 / 207, A20N: 65 / 207, B77W: 72 / 207 },
   co2PerKgFuel: 3.16,
   runwayShare: 0.2,
   sansTarget: 0.30,
 };
 
+const NEO = new Set(['A20N', 'A21N', 'A19N', 'B38M', 'B39M', 'B37M']);
 const GROUPS = [['BOMOX', 'DATAP', 'EGREP', 'ISLAM', 'MIGDA'], ['EGPOB', 'RIBAM'], ['KAROX']];
-
 const exitOf = (r) => r.sid.split(' ')[0];
 
 function lookup(index) {
@@ -19,63 +23,64 @@ function lookup(index) {
   return map;
 }
 
-// Flows: [{runway, exit, aircraft, n}] departures per day, optionally with the fleet swap applied.
-function flows(index, fleet, basis) {
-  const exits = [...new Set(index.scenarios.map(exitOf))];
-  const out = [];
-  for (const rwy of Object.keys(basis.runwaySplit)) {
-    for (const [ac, m] of Object.entries(basis.mix)) {
-      for (const ex of exits) {
-        out.push({
-          runway: rwy,
-          exit: ex,
-          aircraft: fleet && ac === 'A320' ? 'A20N' : ac,
-          n: (basis.departuresPerDay * basis.runwaySplit[rwy] * m) / exits.length,
-        });
-      }
-    }
-  }
-  return out;
-}
-
-function applyRunway(fl, basis) {
-  const out = [];
-  for (const f of fl) {
-    if (f.runway === '34C' && (f.aircraft === 'A320' || f.aircraft === 'A20N')) {
-      out.push({ ...f, n: f.n * (1 - basis.runwayShare) });
-      out.push({ ...f, runway: '34L', n: f.n * basis.runwayShare });
-    } else out.push(f);
-  }
-  return out;
-}
-
-function total(fl, rec, basis) {
-  let departures = 0, fuelKg = 0, res = 0;
-  for (const f of fl) {
-    const r = rec.get(`${f.runway}|${f.exit}|${f.aircraft}`);
-    if (!r) throw new Error(`no scenario for ${f.runway} ${f.exit} ${f.aircraft}`);
-    departures += f.n;
-    fuelKg += f.n * r.to10k.fuel_kg;
-    res += f.n * r.residents['65'];
-  }
-  return { departures, fuelKg, co2Kg: fuelKg * basis.co2PerKgFuel, res65PerDep: res / departures };
-}
-
-export function buildModel(index, levers, basis = BASIS) {
-  const rec = lookup(index);
-  const base = total(flows(index, false, basis), rec, basis);
-  const fleetFlows = flows(index, !!levers.fleet, basis);
-  const afterFleet = levers.fleet ? total(fleetFlows, rec, basis) : base;
-  const perDay = levers.runway ? total(applyRunway(fleetFlows, basis), rec, basis) : afterFleet;
+// Aggregates from the Copilot's observed.json (1 Oct 2026, 80% MTOW, ERA5 wind, brake release to 10,000 ft).
+export function observedBasis(obs) {
+  const cls = Object.fromEntries(obs.tables.cls.map((r) => [r.cls, r]));
+  const fuel = (c) => obs.classes[c].fuel.fuel_80 / obs.classes[c].fuel.n;
+  const n = (c) => obs.classes[c].fuel.n;
+  const narrowTypes = obs.tables.icao_type.filter((r) => !['A332', 'A333', 'A339', 'A359', 'A388', 'B744', 'B77L', 'B77W', 'B788', 'B789', 'B78X'].includes(r.icao_type));
+  const neo = narrowTypes.filter((r) => NEO.has(r.icao_type)).reduce((a, r) => a + r.departures, 0);
+  const all = narrowTypes.reduce((a, r) => a + r.departures, 0);
+  const a = obs.swaps.A320.fuel;
   return {
-    perDay,
-    base: { fuelKg: base.fuelKg, co2Kg: base.co2Kg, res65PerDep: base.res65PerDep },
-    savings: {
-      fleetCo2Kg: base.co2Kg - afterFleet.co2Kg,
-      runwayCo2Kg: levers.runway ? afterFleet.co2Kg - perDay.co2Kg : 0,
-      nightCo2Kg: 0,
-    },
-    goalShare: (base.co2Kg - perDay.co2Kg) / base.co2Kg / basis.sansTarget,
+    nN: n('narrowbody'), nW: n('widebody'),
+    fuelN: fuel('narrowbody'), fuelW: fuel('widebody'),
+    resN: cls.narrowbody.residents_lamax65_mean, resW: cls.widebody.residents_lamax65_mean,
+    nA320: a.n, dFuelA320: (a.swap_fuel_80 - a.fuel_80) / a.n,
+    neoShareN: neo / all,
+  };
+}
+
+// Mean over exits and runways (observed split) of catalogue values for one aircraft.
+function catMean(rec, index, ac, key, runways) {
+  const exits = [...new Set(index.scenarios.map(exitOf))];
+  let s = 0, w = 0;
+  for (const [rwy, share] of Object.entries(runways)) for (const ex of exits) {
+    const r = rec.get(`${rwy}|${ex}|${ac}`);
+    if (!r) throw new Error(`no scenario for ${rwy} ${ex} ${ac}`);
+    s += share * key(r); w += share;
+  }
+  return s / w;
+}
+
+export function buildModel(index, levers, ob, basis = BASIS) {
+  if (!ob) throw new Error('observed basis missing');
+  const rec = lookup(index);
+  const N = ob.nN + ob.nW, k = basis.departuresPerDay / N;
+  const fuelR = (r) => r.to10k.fuel_kg, resR = (r) => r.residents['65'];
+  const d34 = (ac, key) => catMean(rec, index, ac, key, { '34L': 1 }) - catMean(rec, index, ac, key, { '34C': 1 });
+  const baseFuel = k * (ob.nN * ob.fuelN + ob.nW * ob.fuelW);
+  const baseRes = (ob.nN * ob.resN + ob.nW * ob.resW) / N;
+  // fleet: every A320 (ceo) becomes an A320neo on the same tracks
+  const fleetFuel = levers.fleet ? k * ob.nA320 * ob.dFuelA320 : 0;
+  const fleetRes = levers.fleet ? (ob.nA320 / N) * (catMean(rec, index, 'A20N', resR, basis.runwaySplit) - catMean(rec, index, 'A320', resR, basis.runwaySplit)) : 0;
+  // runway balance: a share of 34C narrowbodies use 34L for the same exit
+  let runFuel = 0, runRes = 0;
+  if (levers.runway) {
+    const moved = ob.nN * basis.runwaySplit['34C'] * basis.runwayShare;            // per observed day
+    const neo = Math.min(1, ob.neoShareN + (levers.fleet ? ob.nA320 / ob.nN : 0));  // A320s are neo after the fleet lever
+    const df = (1 - neo) * d34('A320', fuelR) + neo * d34('A20N', fuelR);
+    const dr = (1 - neo) * d34('A320', resR) + neo * d34('A20N', resR);
+    runFuel = k * moved * df;
+    runRes = (moved / N) * dr;
+  }
+  const fuelKg = baseFuel + fleetFuel + runFuel;
+  const c = basis.co2PerKgFuel;
+  return {
+    perDay: { departures: basis.departuresPerDay, fuelKg, co2Kg: fuelKg * c, res65PerDep: baseRes + fleetRes + runRes },
+    base: { fuelKg: baseFuel, co2Kg: baseFuel * c, res65PerDep: baseRes },
+    savings: { fleetCo2Kg: fleetFuel ? -fleetFuel * c : 0, runwayCo2Kg: runFuel ? -runFuel * c : 0, nightCo2Kg: 0 },
+    goalShare: (baseFuel - fuelKg) / baseFuel / basis.sansTarget,
   };
 }
 

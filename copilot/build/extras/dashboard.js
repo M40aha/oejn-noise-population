@@ -1,6 +1,6 @@
 // Dashboard mode (spec 6.6, 6.7): a light glass page over #viewport, with lever toggles in the sidebar.
 // Lazy-loaded by extras.js the first time Mode = Dashboard. Every figure is modelled and labelled as such.
-import { BASIS, buildModel, scale, runwayTable } from './dashboard-model.mjs';
+import { BASIS, buildModel, observedBasis, scale, runwayTable } from './dashboard-model.mjs';
 import { CROSSWALK } from './layout.js';
 
 // Load the stylesheet (same cache-busting query as this module) before the module resolves, so nothing flashes.
@@ -105,7 +105,7 @@ const PAGE = `
   </div>
   <div class="mx-row mx-row-3">
     <div class="mx-card mx-perdep">
-      <div class="mx-t"><span>FUEL PER DEPARTURE · AVERAGE OF 8 EXITS (kg)</span><span class="mx-tag">Modelled</span></div>
+      <div class="mx-t"><span>FUEL PER DEPARTURE · AVERAGE OF 8 EXITS (kg)</span><span class="mx-tag">Simulated published routes</span></div>
       <div class="mx-bars" data-v="perdep"></div>
       <div class="mx-key"><span class="c">34C</span><span class="l">34L</span></div>
     </div>
@@ -145,6 +145,7 @@ const PAGE = `
 export function mountDashboard(host) {
   const state = { period: 'year', aircraft: 'A320', levers: { fleet: true, runway: true, night: false } };
   let index = null;
+  let ob = null; // observed-day basis (copilot/data/observed.json)
   let loadError = null;
   let night = null; // { kpis } once the engine has run, or { error }
 
@@ -177,9 +178,9 @@ export function mountDashboard(host) {
   const head = document.querySelector('.sidebar > .section-head');
   head ? head.after(side) : document.querySelector('.sidebar')?.prepend(side);
 
-  fetch(new URL('scenarios/index.json', document.baseURI))
-    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`scenarios/index.json: HTTP ${r.status}`))))
-    .then((j) => { index = j; renderAll(); })
+  const getJson = (f) => fetch(new URL(f, document.baseURI)).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${f}: HTTP ${r.status}`))));
+  Promise.all([getJson('scenarios/index.json'), getJson('copilot/data/observed.json')])
+    .then(([j, o]) => { ob = observedBasis(o); index = j; renderAll(); })
     .catch((e) => { loadError = e; console.warn('masarExtras dashboard:', e); render(); });
 
   function renderAll() {
@@ -196,7 +197,7 @@ export function mountDashboard(host) {
       return;
     }
     const { period, levers } = state;
-    const m = buildModel(index, levers);
+    const m = buildModel(index, levers, ob);
     const now = scale(m.perDay, period);
     const base = scale({ departures: m.perDay.departures, fuelKg: m.base.fuelKg, co2Kg: m.base.co2Kg }, period);
     const per = (kg) => scale({ departures: 0, fuelKg: kg, co2Kg: 0 }, period).fuelKg;
@@ -220,7 +221,7 @@ export function mountDashboard(host) {
     const resSub = v('res-sub');
     resSub.classList.remove('good', 'bad');
     if (levers.runway) {
-      const without = buildModel(index, { ...levers, runway: false }).perDay.res65PerDep;
+      const without = buildModel(index, { ...levers, runway: false }, ob).perDay.res65PerDep;
       const d = m.perDay.res65PerDep - without;
       resSub.classList.add(d > 0 ? 'bad' : 'good');
       resSub.textContent = `${signed(d, people)} from runway balance`;
@@ -353,26 +354,27 @@ export function mountDashboard(host) {
 
   function renderFoot() {
     const src = index.sources ?? {};
-    const mix = Object.fromEntries(Object.entries(BASIS.mix).map(([k, s]) => [k, N0.format(s * 100)]));
     const split = BASIS.runwaySplit;
     const daysMonth = BASIS.daysPerMonth;
+    const N = ob.nN + ob.nW;
     v('foot').innerHTML = `
       <h3>Basis</h3>
       <p>Illustrative year scaled to 2025 OEJN traffic of about 310,000 flights (Arab News, Jeddah Airports Company), so about
       ${int(BASIS.departuresPerDay * BASIS.daysPerYear)} departures a year and ${int(BASIS.departuresPerDay)} a day. Month = ${int(BASIS.departuresPerDay)} × ${daysMonth}.
-      Per-departure values come from the ${index.scenarios.length} modelled route scenarios: brake release to 10,000 ft, calm air, 80% MTOW,
-      CO₂ = fuel × ${BASIS.co2PerKgFuel}. The runway split is 34C ${N0.format(split['34C'] * 100)}% / 34L ${N0.format(split['34L'] * 100)}% (the 1 Oct observed split).
-      Exits are split evenly across the 8 SIDs. The aircraft mix maps the 1 Oct observed types to the three modelled types:
-      narrowbody ceo → A320 (${mix.A320}%), narrowbody neo → A20N (${mix.A20N}%), widebody → B77W (${mix.B77W}%).
-      Fleet lever: every A320 flies as an A20N. Runway balance: ${N0.format(BASIS.runwayShare * 100)}% of 34C narrowbody departures move to 34L for the same exit.
+      Base fuel and residents per departure come from the ${int(N)} departures recorded on 1 Oct 2026, by class, each with its own type:
+      narrowbody ${int(ob.nN)} (${int(ob.fuelN)} kg to 10,000 ft on average), widebody ${int(ob.nW)} (${int(ob.fuelW)} kg; A330, B787, B777 and others).
+      Fuel: OpenAP on the recorded tracks with ERA5 wind, brake release to 10,000 ft, 80% MTOW; CO₂ = fuel × ${BASIS.co2PerKgFuel}.
+      Fleet lever: the ${int(ob.nA320)} recorded A320 departures flown by an A320neo on the same tracks (${int(Math.abs(ob.dFuelA320))} kg less each).
+      Runway balance: ${N0.format(BASIS.runwayShare * 100)}% of 34C narrowbody departures move to 34L for the same exit; the change per departure is 34L minus 34C
+      in the ${index.scenarios.length} simulated published-route scenarios (A320 and A320neo, calm air). The runway split is 34C ${N0.format(split['34C'] * 100)}% / 34L ${N0.format(split['34L'] * 100)}% (the 1 Oct observed split).
       Night shift: half of the night departures move to the day on the 1 Oct observed day (the Copilot's engine); it changes no fuel or CO₂ here.
-      Residents ≥65 dB are WorldPop 2025 people inside the 65 dB LAmax contour of one departure (ECAC Doc 29, daytime, still air), averaged over the traffic.</p>
+      Residents ≥65 dB are WorldPop 2025 people inside the 65 dB LAmax contour of one recorded departure (ECAC Doc 29), averaged over the traffic.</p>
       <h3>Sources</h3>
       <ul>
         <li>Traffic: Arab News, Jeddah Airports Company (2025 OEJN flights).</li>
         <li>Procedures: ${esc(src.procedures ?? 'SANS AIP')}.</li>
         <li>Fuel: ${esc(src.fuel_model ?? 'OpenAP')}. Noise and residents: ${esc(src.noise_model ?? 'oejn-noise-population')}; population: ${esc(src.population ?? 'WorldPop')}.</li>
-        <li>Runway split, aircraft mix and the night shift: departures observed on 1 Oct 2026, aggregates only.</li>
+        <li>Base fuel, residents, runway split and the night shift: departures observed on 1 Oct 2026, aggregates only.</li>
         <li>Crosswalk: <a href="${LINKS.caesp}" target="_blank" rel="noopener">GACA CAESP framework</a> and <a href="${LINKS.part156}" target="_blank" rel="noopener">GACAR Part 156</a>.</li>
       </ul>`;
   }
